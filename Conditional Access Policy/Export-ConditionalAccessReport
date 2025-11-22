@@ -1,0 +1,824 @@
+<#
+.SYNOPSIS
+    Generate a Conditional Access policy documentation report (HTML + optional CSV).
+
+.DESCRIPTION
+    Connects to Microsoft Graph, retrieves all Conditional Access policies,
+    flattens the key settings (who, apps, conditions, grant & session controls)
+    and generates a human-readable HTML report using a built-in template.
+
+.NOTES
+    Script Name    : Export-ConditionalAccessReport.ps1
+    Version        : 0.4
+    Author         : [Your Name]
+    Approved By    : [Approver's Name]
+    Date           : [Date]
+    Purpose        : Document Conditional Access policies for audit, review, and troubleshooting.
+
+.PREREQUISITES
+    - Microsoft Graph PowerShell SDK:
+        Install-Module Microsoft.Graph -Scope CurrentUser -AllowClobber -Force
+    - Permissions:
+        Policy.Read.All, Directory.Read.All, Organization.Read.All
+
+.PARAMETERS
+    -OutputFolder    Folder where reports will be written (default C:\Reports\ConditionalAccess)
+    -HtmlFileName    HTML report file name (default CA-PolicyReport.html)
+    -CsvFileName     CSV file name when -ExportCsv is used (default CA-PolicyReport.csv)
+    -ExportCsv       Also exports a CSV copy of the flattened data.
+
+.EXAMPLE
+    .\Export-ConditionalAccessReport.ps1
+
+.EXAMPLE
+    .\Export-ConditionalAccessReport.ps1 -ExportCsv
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$OutputFolder = "C:\Reports\ConditionalAccess",
+
+    [Parameter(Mandatory = $false)]
+    [string]$HtmlFileName = "CA-PolicyReport.html",
+
+    [Parameter(Mandatory = $false)]
+    [string]$CsvFileName = "CA-PolicyReport.csv",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$ExportCsv
+)
+
+#region Helper Functions
+function ConvertTo-HtmlSafe {
+    param(
+        [string]$Text
+    )
+    if ($null -eq $Text) { return "" }
+
+    $encoded = $Text.Replace('&', '&amp;')
+    $encoded = $encoded.Replace('<', '&lt;')
+    $encoded = $encoded.Replace('>', '&gt;')
+    $encoded = $encoded.Replace('"', '&quot;')
+    $encoded = $encoded.Replace("'", '&#39;')
+    return $encoded
+}
+#endregion Helper Functions
+
+Write-Host "=== Conditional Access Policy Report ===" -ForegroundColor Cyan
+
+#region Import Graph Module & Connect
+
+if (-not (Get-Module -ListAvailable -Name Microsoft.Graph)) {
+    Write-Error "The 'Microsoft.Graph' module is not installed. Install it with:
+    Install-Module Microsoft.Graph -Scope CurrentUser -AllowClobber -Force"
+    return
+}
+
+Import-Module Microsoft.Graph -ErrorAction Stop
+
+# Try existing context
+$needConnect = $true
+try {
+    $ctx = Get-MgContext -ErrorAction Stop
+    if ($ctx -and $ctx.Account) {
+        $needConnect = $false
+        Write-Host "Using existing Microsoft Graph context: $($ctx.Account)" -ForegroundColor Yellow
+    }
+}
+catch {
+    $needConnect = $true
+}
+
+if ($needConnect) {
+    Write-Host "Connecting to Microsoft Graph..." -ForegroundColor Yellow
+    Connect-MgGraph -Scopes "Policy.Read.All","Directory.Read.All","Organization.Read.All"
+}
+
+try {
+    Select-MgProfile -Name beta -ErrorAction SilentlyContinue
+}
+catch {
+    Write-Warning "Could not select beta profile. Continuing with current profile."
+}
+
+#endregion Import Graph Module & Connect
+
+#region Get Tenant & Conditional Access Policies
+
+Write-Host "Retrieving tenant information..." -ForegroundColor Yellow
+$tenant = Get-MgOrganization -ErrorAction Stop | Select-Object -First 1
+$tenantName = $tenant.DisplayName
+$tenantNameHtml = ConvertTo-HtmlSafe $tenantName
+
+Write-Host "Retrieving Conditional Access policies..." -ForegroundColor Yellow
+$policies = Get-MgIdentityConditionalAccessPolicy -All
+
+if (-not $policies) {
+    Write-Warning "No Conditional Access policies found."
+}
+
+Write-Host "Resolving user, group, and app IDs to display names..." -ForegroundColor Yellow
+
+# Collect all user, group, and app IDs referenced in CA policies
+$allUserIds  = @()
+$allGroupIds = @()
+$allAppIds   = @()
+
+foreach ($p in $policies) {
+    $u = $p.Conditions.Users
+    if ($u) {
+        $allUserIds  += $u.IncludeUsers
+        $allUserIds  += $u.ExcludeUsers
+        $allGroupIds += $u.IncludeGroups
+        $allGroupIds += $u.ExcludeGroups
+    }
+
+    $a = $p.Conditions.Applications
+    if ($a) {
+        $allAppIds += $a.IncludeApplications
+        $allAppIds += $a.ExcludeApplications
+    }
+}
+
+# Keep only GUID-ish values, skip 'All', 'None'
+$allUserIds = $allUserIds |
+    Where-Object { $_ -and $_ -notin @("All","None") -and ($_ -match '^[0-9a-fA-F-]{36}$') } |
+    Select-Object -Unique
+
+$allGroupIds = $allGroupIds |
+    Where-Object { $_ -and $_ -notin @("All","None") -and ($_ -match '^[0-9a-fA-F-]{36}$') } |
+    Select-Object -Unique
+
+$allAppIds = $allAppIds |
+    Where-Object { $_ -and $_ -notin @("All","None") -and ($_ -match '^[0-9a-fA-F-]{8}-') } |
+    Select-Object -Unique
+
+$userCache  = @{}
+$groupCache = @{}
+$appCache   = @{}
+
+foreach ($uid in $allUserIds) {
+    try {
+        $u = Get-MgUser -UserId $uid -ErrorAction Stop
+        $userCache[$uid] = $u.DisplayName
+    }
+    catch {
+        $userCache[$uid] = $uid
+    }
+}
+
+foreach ($gid in $allGroupIds) {
+    try {
+        $g = Get-MgGroup -GroupId $gid -ErrorAction Stop
+        $groupCache[$gid] = $g.DisplayName
+    }
+    catch {
+        $groupCache[$gid] = $gid
+    }
+}
+
+Write-Host "Resolving application IDs to names..." -ForegroundColor Yellow
+foreach ($appid in $allAppIds) {
+    try {
+        $sp = Get-MgServicePrincipal -Filter "appId eq '$appid'" -ErrorAction Stop
+        if ($sp.DisplayName) {
+            $appCache[$appid] = $sp.DisplayName
+        }
+        else {
+            $appCache[$appid] = $appid
+        }
+    }
+    catch {
+        $appCache[$appid] = $appid
+    }
+}
+
+#endregion Get Tenant & Conditional Access Policies
+
+#region Flatten Policy Data
+
+Write-Host "Flattening Conditional Access policy data..." -ForegroundColor Yellow
+
+$report = foreach ($p in $policies) {
+
+    $users      = $p.Conditions.Users
+    $apps       = $p.Conditions.Applications
+    $platforms  = $p.Conditions.Platforms
+    $locations  = $p.Conditions.Locations
+    $devices    = $p.Conditions.Devices
+    $clientApps = $p.Conditions.ClientAppTypes
+    $userRisk   = $p.Conditions.UserRiskLevels
+    $signInRisk = $p.Conditions.SignInRiskLevels
+
+    $grant      = $p.GrantControls
+    $session    = $p.SessionControls
+
+    # WHO (users / groups / roles)
+    $includeUsers      = ""
+    $excludeUsers      = ""
+    $includeGroups     = ""
+    $excludeGroups     = ""
+    $includeRoles      = ""
+    $excludeRoles      = ""
+    $guestOrExternal   = ""
+
+    if ($users) {
+        $includeUsersRaw  = $users.IncludeUsers
+        $excludeUsersRaw  = $users.ExcludeUsers
+        $includeGroupsRaw = $users.IncludeGroups
+        $excludeGroupsRaw = $users.ExcludeGroups
+
+        if ($includeUsersRaw) {
+            $includeUsers = ($includeUsersRaw | ForEach-Object {
+                if ($_ -and $userCache.ContainsKey($_)) { $userCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        if ($excludeUsersRaw) {
+            $excludeUsers = ($excludeUsersRaw | ForEach-Object {
+                if ($_ -and $userCache.ContainsKey($_)) { $userCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        if ($includeGroupsRaw) {
+            $includeGroups = ($includeGroupsRaw | ForEach-Object {
+                if ($_ -and $groupCache.ContainsKey($_)) { $groupCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        if ($excludeGroupsRaw) {
+            $excludeGroups = ($excludeGroupsRaw | ForEach-Object {
+                if ($_ -and $groupCache.ContainsKey($_)) { $groupCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        $includeRoles    = ($users.IncludeRoles -join ";")
+        $excludeRoles    = ($users.ExcludeRoles -join ";")
+        $guestOrExternal = $users.GuestOrExternalUserTypes
+    }
+
+    # WHAT (apps)
+    $includeApps             = ""
+    $excludeApps             = ""
+    $includeUserActions      = ""
+    $includeProtectionLevels = ""
+    if ($apps) {
+
+        if ($apps.IncludeApplications) {
+            $includeApps = ($apps.IncludeApplications | ForEach-Object {
+                if ($appCache.ContainsKey($_)) { $appCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        if ($apps.ExcludeApplications) {
+            $excludeApps = ($apps.ExcludeApplications | ForEach-Object {
+                if ($appCache.ContainsKey($_)) { $appCache[$_] } else { $_ }
+            }) -join ";"
+        }
+
+        $includeUserActions      = ($apps.IncludeUserActions -join ";")
+        $includeProtectionLevels = ($apps.IncludeProtectionLevels -join ";")
+    }
+
+    # Platforms / Locations / Client apps / Device state
+    $includePlatforms        = ""
+    $excludePlatforms        = ""
+    if ($platforms) {
+        $includePlatforms        = ($platforms.IncludePlatforms -join ";")
+        $excludePlatforms        = ($platforms.ExcludePlatforms -join ";")
+    }
+
+    $includeLocations        = ""
+    $excludeLocations        = ""
+    if ($locations) {
+        $includeLocations        = ($locations.IncludeLocations -join ";")
+        $excludeLocations        = ($locations.ExcludeLocations -join ";")
+    }
+
+    $clientAppTypes          = ""
+    if ($clientApps) {
+        $clientAppTypes          = ($clientApps -join ";")
+    }
+
+    $deviceFilterMode        = ""
+    $deviceFilterRule        = ""
+    if ($devices -and $devices.DeviceFilter) {
+        $deviceFilterMode        = $devices.DeviceFilter.Mode
+        $deviceFilterRule        = $devices.DeviceFilter.Rule
+    }
+
+    $userRiskLevels          = ""
+    if ($userRisk) {
+        $userRiskLevels          = ($userRisk -join ";")
+    }
+
+    $signInRiskLevels        = ""
+    if ($signInRisk) {
+        $signInRiskLevels        = ($signInRisk -join ";")
+    }
+
+    # Grant controls
+    $grantOperator           = ""
+    $grantControls           = ""
+    $grantCustomFactors      = ""
+    $grantTermsOfUse         = ""
+    if ($grant) {
+        $grantOperator           = $grant.Operator
+        $grantControls           = ($grant.BuiltInControls -join ";")
+        $grantCustomFactors      = ($grant.CustomAuthenticationFactors -join ";")
+        $grantTermsOfUse         = ($grant.TermsOfUse -join ";")
+    }
+
+    # Session controls
+    $sess_AppRestrictions    = ""
+    $sess_SFEnabled          = ""
+    $sess_SFType             = ""
+    $sess_SFValue            = ""
+    $sess_PersistentBrowser  = ""
+
+    if ($session) {
+        if ($session.ApplicationEnforcedRestrictions) {
+            $sess_AppRestrictions = $session.ApplicationEnforcedRestrictions.IsEnabled
+        }
+        if ($session.SignInFrequency) {
+            $sess_SFEnabled       = $session.SignInFrequency.IsEnabled
+            $sess_SFType          = $session.SignInFrequency.Type
+            $sess_SFValue         = $session.SignInFrequency.Value
+        }
+        if ($session.PersistentBrowser) {
+            $sess_PersistentBrowser = $session.PersistentBrowser.IsEnabled
+        }
+    }
+
+    # Human-readable summary
+    $summaryParts = @()
+
+    switch ($p.State) {
+        "enabled" {
+            $summaryParts += "Policy is ENABLED"
+        }
+        "enabledForReportingButNotEnforced" {
+            $summaryParts += "Policy is in REPORT-ONLY mode"
+        }
+        "disabled" {
+            $summaryParts += "Policy is DISABLED"
+        }
+    }
+
+    if ($includeGroups) {
+        $summaryParts += "Targets groups: $includeGroups"
+    }
+    elseif ($includeUsers -eq "All") {
+        $summaryParts += "Targets all users"
+    }
+    elseif ($includeUsers) {
+        $summaryParts += "Targets users: $includeUsers"
+    }
+
+    if ($includeApps) {
+        $summaryParts += "Applies to apps: $includeApps"
+    }
+
+    if ($grantControls -match "mfa") {
+        $summaryParts += "Requires MFA"
+    }
+    if ($grantControls -match "compliantDevice") {
+        $summaryParts += "Requires compliant device"
+    }
+    if ($grantControls -match "domainJoinedDevice") {
+        $summaryParts += "Requires hybrid Azure AD joined device"
+    }
+    if ($grantControls -match "approvedApplication") {
+        $summaryParts += "Requires approved client app"
+    }
+    if ($grantControls -match "passwordChange") {
+        $summaryParts += "Requires password change"
+    }
+
+    if ($includeLocations -and $includeLocations -ne "All") {
+        $summaryParts += "Location-filtered (included: $includeLocations)"
+    }
+    if ($excludeLocations) {
+        $summaryParts += "Excludes locations: $excludeLocations"
+    }
+
+    if ($clientAppTypes) {
+        $summaryParts += "Client apps: $clientAppTypes"
+    }
+
+    if ($userRiskLevels) {
+        $summaryParts += "User risk levels: $userRiskLevels"
+    }
+    if ($signInRiskLevels) {
+        $summaryParts += "Sign-in risk levels: $signInRiskLevels"
+    }
+
+    $summary = ""
+    if ($summaryParts.Count -gt 0) {
+        $summary = ($summaryParts -join ". ") + "."
+    }
+
+    [PSCustomObject]@{
+        PolicyId                          = $p.Id
+        Name                              = $p.DisplayName
+        State                             = $p.State
+
+        IncludeUsers                      = $includeUsers
+        ExcludeUsers                      = $excludeUsers
+        IncludeGroups                     = $includeGroups
+        ExcludeGroups                     = $excludeGroups
+        IncludeRoles                      = $includeRoles
+        ExcludeRoles                      = $excludeRoles
+        IncludeGuestsOrExternal           = $guestOrExternal
+        UserRiskLevels                    = $userRiskLevels
+        SignInRiskLevels                  = $signInRiskLevels
+
+        IncludeApps                       = $includeApps
+        ExcludeApps                       = $excludeApps
+        IncludeUserActions                = $includeUserActions
+        IncludeProtectionLevels           = $includeProtectionLevels
+
+        IncludePlatforms                  = $includePlatforms
+        ExcludePlatforms                  = $excludePlatforms
+        ClientAppTypes                    = $clientAppTypes
+        IncludeLocations                  = $includeLocations
+        ExcludeLocations                  = $excludeLocations
+        DeviceFilterMode                  = $deviceFilterMode
+        DeviceFilterRule                  = $deviceFilterRule
+
+        GrantControlOperator              = $grantOperator
+        GrantControls                     = $grantControls
+        GrantCustomAuthContext            = $grantCustomFactors
+        RequireTermsOfUse                 = $grantTermsOfUse
+
+        Session_UseAppEnforcedRestrictions= $sess_AppRestrictions
+        Session_SignInFrequencyEnabled    = $sess_SFEnabled
+        Session_SignInFrequencyInterval   = $sess_SFType
+        Session_SignInFrequencyValue      = $sess_SFValue
+        Session_PersistentBrowser         = $sess_PersistentBrowser
+
+        Summary                           = $summary
+    }
+}
+
+#endregion Flatten Policy Data
+
+#region Optional CSV Export
+
+New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+
+if ($ExportCsv -and $report) {
+    $csvPath = Join-Path $OutputFolder $CsvFileName
+    Write-Host "Exporting CSV report to: $csvPath" -ForegroundColor Yellow
+    $report | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+}
+
+#endregion Optional CSV Export
+
+#region Build HTML Report
+
+Write-Host "Building HTML report..." -ForegroundColor Yellow
+
+$totalPolicies    = $report.Count
+$enabledPolicies  = ($report | Where-Object { $_.State -eq "enabled" }).Count
+$reportOnly       = ($report | Where-Object { $_.State -eq "enabledForReportingButNotEnforced" }).Count
+$disabledPolicies = ($report | Where-Object { $_.State -eq "disabled" }).Count
+
+$generatedDate = (Get-Date).ToString("yyyy-MM-dd HH:mm")
+
+# Build <tr> rows
+$rows = foreach ($p in $report) {
+
+    switch ($p.State) {
+        "enabled" {
+            $stateClass = "state-enabled"
+            $stateText  = "Enabled"
+        }
+        "enabledForReportingButNotEnforced" {
+            $stateClass = "state-report-only"
+            $stateText  = "Report-only"
+        }
+        default {
+            $stateClass = "state-disabled"
+            $stateText  = "Disabled"
+        }
+    }
+
+    $policyNameHtml       = ConvertTo-HtmlSafe $p.Name
+    $policyIdHtml         = ConvertTo-HtmlSafe $p.PolicyId
+    $includeUsersHtml     = ConvertTo-HtmlSafe $p.IncludeUsers
+    $excludeUsersHtml     = ConvertTo-HtmlSafe $p.ExcludeUsers
+    $includeGroupsHtml    = ConvertTo-HtmlSafe $p.IncludeGroups
+    $excludeGroupsHtml    = ConvertTo-HtmlSafe $p.ExcludeGroups
+    $includeRolesHtml     = ConvertTo-HtmlSafe $p.IncludeRoles
+    $includeAppsHtml      = ConvertTo-HtmlSafe $p.IncludeApps
+    $excludeAppsHtml      = ConvertTo-HtmlSafe $p.ExcludeApps
+    $includePlatformsHtml = ConvertTo-HtmlSafe $p.IncludePlatforms
+    $includeLocationsHtml = ConvertTo-HtmlSafe $p.IncludeLocations
+    $clientAppsHtml       = ConvertTo-HtmlSafe $p.ClientAppTypes
+    $deviceFilterHtml     = ConvertTo-HtmlSafe ("$($p.DeviceFilterMode) $($p.DeviceFilterRule)")
+    $grantControlsHtml    = ConvertTo-HtmlSafe $p.GrantControls
+    $grantOperatorHtml    = ConvertTo-HtmlSafe $p.GrantControlOperator
+    $summaryHtml          = ConvertTo-HtmlSafe $p.Summary
+
+@"
+<tr>
+    <td>
+        <strong>$policyNameHtml</strong><br />
+        <span class='small muted'>ID: $policyIdHtml</span>
+    </td>
+    <td>
+        <span class='state-badge $stateClass'>$stateText</span>
+    </td>
+    <td class='small'>
+        <div><span class='muted'>Include Users:</span> $includeUsersHtml</div>
+        <div><span class='muted'>Exclude Users:</span> $excludeUsersHtml</div>
+        <div><span class='muted'>Include Groups:</span> $includeGroupsHtml</div>
+        <div><span class='muted'>Exclude Groups:</span> $excludeGroupsHtml</div>
+        <div><span class='muted'>Include Roles:</span> $includeRolesHtml</div>
+    </td>
+    <td class='small'>
+        <div><span class='muted'>Include Apps:</span> $includeAppsHtml</div>
+        <div><span class='muted'>Exclude Apps:</span> $excludeAppsHtml</div>
+    </td>
+    <td class='small'>
+        <div><span class='muted'>Platforms:</span> $includePlatformsHtml</div>
+        <div><span class='muted'>Locations:</span> $includeLocationsHtml</div>
+        <div><span class='muted'>Client Apps:</span> $clientAppsHtml</div>
+        <div><span class='muted'>Device Filter:</span> $deviceFilterHtml</div>
+    </td>
+    <td class='small'>
+        <div><span class='muted'>Operator:</span> $grantOperatorHtml</div>
+        <div><span class='muted'>Controls:</span> $grantControlsHtml</div>
+    </td>
+    <td class='small'>
+        <div><span class='muted'>Sign-in frequency:</span> $($p.Session_SignInFrequencyValue) $($p.Session_SignInFrequencyInterval)</div>
+        <div><span class='muted'>Persistent browser:</span> $($p.Session_PersistentBrowser)</div>
+        <div><span class='muted'>App enforced restrictions:</span> $($p.Session_UseAppEnforcedRestrictions)</div>
+    </td>
+    <td class='small'>
+        $summaryHtml
+    </td>
+</tr>
+"@
+}
+
+$rowsJoined = $rows -join "`r`n"
+
+# HTML Template
+$htmlTemplate = @'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <title>Conditional Access Policy Report</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            margin: 0;
+            background: #f4f5f7;
+            color: #222;
+        }
+
+        header {
+            background: #0f6cbd;
+            color: #fff;
+            padding: 16px 24px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+        }
+
+        header h1 {
+            margin: 0;
+            font-size: 20px;
+        }
+
+        header .subtitle {
+            font-size: 13px;
+            opacity: 0.9;
+        }
+
+        .container {
+            padding: 20px 24px 40px 24px;
+        }
+
+        .summary-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            margin-bottom: 20px;
+        }
+
+        .summary-card {
+            background: #fff;
+            border-radius: 8px;
+            padding: 12px 16px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+            min-width: 150px;
+        }
+
+        .summary-card .label {
+            font-size: 12px;
+            text-transform: uppercase;
+            letter-spacing: .04em;
+            opacity: 0.7;
+        }
+
+        .summary-card .value {
+            font-size: 20px;
+            font-weight: 600;
+            margin-top: 4px;
+        }
+
+        .filters {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 12px;
+        }
+
+        .filters input[type="text"] {
+            padding: 6px 8px;
+            border-radius: 4px;
+            border: 1px solid #ccc;
+            min-width: 220px;
+        }
+
+        .filters .legend {
+            font-size: 12px;
+            opacity: 0.7;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: #fff;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+
+        thead {
+            background: #f3f4f6;
+        }
+
+        thead th {
+            text-align: left;
+            padding: 8px 10px;
+            font-size: 12px;
+            text-transform: uppercase;
+            letter-spacing: .04em;
+            border-bottom: 1px solid #ddd;
+        }
+
+        tbody td {
+            padding: 8px 10px;
+            border-bottom: 1px solid #eee;
+            vertical-align: top;
+            font-size: 13px;
+        }
+
+        tbody tr:nth-child(even) {
+            background: #fafafa;
+        }
+
+        .state-badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+
+        .state-enabled {
+            background: #e4f4e8;
+            color: #256029;
+        }
+
+        .state-disabled {
+            background: #f8d7da;
+            color: #842029;
+        }
+
+        .state-report-only {
+            background: #fff3cd;
+            color: #856404;
+        }
+
+        .small {
+            font-size: 12px;
+        }
+
+        .muted {
+            opacity: 0.7;
+        }
+
+        tfoot td {
+            padding: 8px 10px;
+            font-size: 11px;
+            color: #555;
+            background: #f9fafb;
+        }
+    </style>
+
+    <script>
+        function filterPolicies() {
+            var input = document.getElementById("searchBox");
+            var filter = input.value.toLowerCase();
+            var table = document.getElementById("caPoliciesTable");
+            var trs = table.getElementsByTagName("tr");
+
+            for (var i = 1; i < trs.length; i++) {
+                var row = trs[i];
+                var text = row.innerText.toLowerCase();
+                if (text.indexOf(filter) > -1) {
+                    row.style.display = "";
+                } else {
+                    row.style.display = "none";
+                }
+            }
+        }
+    </script>
+</head>
+<body>
+<header>
+    <h1>Conditional Access Policy Report</h1>
+    <div class="subtitle">
+        Generated on: __REPLACE_GENERATED_DATE__ &middot; Tenant: __REPLACE_TENANT_NAME__
+    </div>
+</header>
+
+<div class="container">
+    <div class="summary-bar">
+        <div class="summary-card">
+            <div class="label">Total Policies</div>
+            <div class="value">__REPLACE_TOTAL_POLICIES__</div>
+        </div>
+        <div class="summary-card">
+            <div class="label">Enabled</div>
+            <div class="value">__REPLACE_ENABLED_POLICIES__</div>
+        </div>
+        <div class="summary-card">
+            <div class="label">Report-Only</div>
+            <div class="value">__REPLACE_REPORTONLY_POLICIES__</div>
+        </div>
+        <div class="summary-card">
+            <div class="label">Disabled</div>
+            <div class="value">__REPLACE_DISABLED_POLICIES__</div>
+        </div>
+    </div>
+
+    <div class="filters">
+        <input id="searchBox" type="text" placeholder="Search by name, app, group, condition..." onkeyup="filterPolicies()" />
+        <span class="legend muted small">Type to filter rows client-side. No data is sent anywhere.</span>
+    </div>
+
+    <table id="caPoliciesTable">
+        <thead>
+            <tr>
+                <th>Name</th>
+                <th>State</th>
+                <th>Who (Users/Groups/Roles)</th>
+                <th>Apps / Resources</th>
+                <th>Conditions</th>
+                <th>Grant Controls</th>
+                <th>Session Controls</th>
+                <th>Summary</th>
+            </tr>
+        </thead>
+        <tbody>
+            __ROWS_PLACEHOLDER__
+        </tbody>
+        <tfoot>
+            <tr>
+                <td colspan="8">
+                    Report generated by Conditional Access export script.
+                </td>
+            </tr>
+        </tfoot>
+    </table>
+</div>
+</body>
+</html>
+'@
+
+$html = $htmlTemplate `
+    -replace '__ROWS_PLACEHOLDER__', $rowsJoined `
+    -replace '__REPLACE_TOTAL_POLICIES__', $totalPolicies `
+    -replace '__REPLACE_ENABLED_POLICIES__', $enabledPolicies `
+    -replace '__REPLACE_REPORTONLY_POLICIES__', $reportOnly `
+    -replace '__REPLACE_DISABLED_POLICIES__', $disabledPolicies `
+    -replace '__REPLACE_TENANT_NAME__', $tenantNameHtml `
+    -replace '__REPLACE_GENERATED_DATE__', $generatedDate
+
+$outFile = Join-Path $OutputFolder $HtmlFileName
+$html | Out-File -FilePath $outFile -Encoding UTF8
+
+#endregion Build HTML Report
+
+Write-Host "HTML report generated: $outFile" -ForegroundColor Green
+if ($ExportCsv) {
+    Write-Host "CSV report (optional) generated in: $OutputFolder\$CsvFileName" -ForegroundColor Green
+}
+Write-Host "Done." -ForegroundColor Cyan
+
